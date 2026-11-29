@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from crossgoose.cellpose.metrics import average_precision
+from jdll_roi import annotation_source, indexed, open_index
 from jdll_unet.crop_reading import CropArray
 from torch.nn import functional as F
 
@@ -16,6 +17,42 @@ from .runtime import CancelledError, write_json
 def compact(labels):
     ids, inverse = np.unique(labels, return_inverse=True)
     return (inverse + (0 if ids[0] == 0 else 1)).reshape(labels.shape).astype(np.int32)
+
+
+def membership_ap(objects, prediction):
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import maximum_bipartite_matching
+
+    prediction = compact(prediction).ravel()
+    sizes = np.bincount(prediction)
+    n_pred = int(prediction.max(initial=0))
+    rows, cols, ious = [], [], []
+    n_true = 0
+    for pixels in objects:
+        if hasattr(pixels, "detach"):
+            pixels = pixels.detach().cpu().numpy()
+        ids, overlap = np.unique(prediction[pixels], return_counts=True)
+        for label, count in zip(ids, overlap):
+            if label:
+                rows.append(n_true)
+                cols.append(label - 1)
+                ious.append(count / (len(pixels) + sizes[label] - count))
+        n_true += 1
+    if not n_true or not n_pred:
+        return np.full(3, float(n_true == n_pred))
+    scores = []
+    for threshold in (0.5, 0.75, 0.9):
+        keep = np.asarray(ious) >= threshold
+        graph = csr_matrix(
+            (
+                np.ones(np.count_nonzero(keep)),
+                (np.asarray(rows, dtype=int)[keep], np.asarray(cols, dtype=int)[keep]),
+            ),
+            shape=(n_true, n_pred),
+        )
+        tp = int(np.count_nonzero(maximum_bipartite_matching(graph, perm_type="column") >= 0))
+        scores.append(tp / (n_true + n_pred - tp))
+    return np.array(scores)
 
 
 def instance_ap(truths, predictions):
@@ -55,7 +92,7 @@ def evaluate(model, data, epoch, config, events):
                 )
             view = ImageView(data.raw_image(pair), record.normalization, data.config["grayscale"])
             image = view[:, :height, :width][:2]
-            truth = np.asarray(CropArray(pair, data.reader, mask=True))
+            truth = None if indexed(pair.mask) else np.asarray(CropArray(pair, data.reader, mask=True))
             if shape != (height, width):
                 image = F.interpolate(
                     torch.from_numpy(image)[None],
@@ -68,13 +105,17 @@ def evaluate(model, data, epoch, config, events):
                 model, image, model.inference_config, events, progress=False
             )
             prediction = result["labels"]
-            if prediction.shape != truth.shape:
-                prediction = resize_labels(prediction, truth.shape)
-            scores = instance_ap([truth], [prediction])[0]
+            if prediction.shape != pair.domain_shape:
+                prediction = resize_labels(prediction, pair.domain_shape)
+            scores = (
+                membership_ap(open_index(pair.mask).plane_objects(pair.region), prediction)
+                if truth is None
+                else instance_ap([truth], [prediction])[0]
+            )
             results.append(
                 {
                     "source_image_path": str(pair.image),
-                    "source_label_path": str(pair.mask),
+                    "source_label_path": str(annotation_source(pair.mask)),
                     "region": pair.region,
                     "scale_factor": scale,
                     "metrics": {

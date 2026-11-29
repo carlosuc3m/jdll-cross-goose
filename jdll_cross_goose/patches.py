@@ -96,19 +96,30 @@ class WarpedFlow:
         return result * np.linalg.norm(vectors, axis=1, keepdims=True) / np.maximum(norm, 1e-12)
 
 
-def sample_points(image, labels, flow, n_samples, sigma, generator, valid):
+def sample_points(image, labels, flow, n_samples, sigma, generator, valid, memberships=None):
     """Upstream RandomOnCellV2 with an explicit RNG for safe threaded prefetch.
 
     The modulo sampling and weighting deliberately match the MIT upstream
     implementation (Julie Mabon); no new flow objective or sampler is introduced.
     """
     height, width = labels.shape
-    initial = torch.nonzero(labels)
+    if memberships is None:
+        initial = torch.nonzero(labels)
+    else:
+        points = {
+            i: torch.from_numpy(np.column_stack(np.unravel_index(pixels, (height, width))))
+            for i, pixels in memberships.items()
+        }
+        initial=torch.cat(list(points.values())) if points else torch.empty((0,2),dtype=torch.int64)
     if len(initial) == 0:
         return torch.zeros((0, 2, 2)), torch.zeros((0, 2, 2)), torch.zeros((0, 2))
-    initial = initial[torch.randint(len(initial), (n_samples,), generator=generator)]
-    ids = labels[initial[:, 0], initial[:, 1]]
-    points = {int(k): torch.nonzero(labels == k) for k in torch.unique(ids)}
+    chosen = torch.randint(len(initial), (n_samples,), generator=generator)
+    initial = initial[chosen]
+    if memberships is None:
+        ids = labels[initial[:, 0], initial[:, 1]]
+        points = {int(k): torch.nonzero(labels == k) for k in torch.unique(ids)}
+    else:
+        ids=torch.cat([torch.full((len(v),),k,dtype=torch.int64) for k,v in points.items()])[chosen]
     maximum = max(len(value) for value in points.values())
     choices = torch.randint(maximum, (n_samples,), generator=generator)
     target = torch.stack(

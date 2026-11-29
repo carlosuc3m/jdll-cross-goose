@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from crossgoose.data.dataset import flow_data_collate_fn
+from jdll_roi import annotation_source, indexed, open_index
 from jdll_unet.annotations import AnnotationPreparation
 from jdll_unet.augment import EmptyPatchError, apply_augmentation, make_augmentation_config
 from jdll_unet.config import AnnotationPreparationConfig, InstanceScaleNormalizationConfig
@@ -144,6 +145,11 @@ class TrainingData:
         )
         root = Path(root)
         supplied = continuation.pair_lists(root, ImageMaskPair) if continuation else None
+        if supplied is None and (root / "jdll-source-pairs.json").is_file():
+            from jdll_unet.io import discover_dataset
+
+            discovered = discover_dataset(root)
+            supplied=(discovered.train,discovered.val)
         train, val = supplied if supplied else (pairs_in(root / "train"), pairs_in(root / "val"))
         if not train:
             train = pairs_in(root)
@@ -243,8 +249,9 @@ class TrainingData:
                 # Analysis already needs one mask at a time. Keep that same
                 # domain view during flow preparation, avoiding repeated full
                 # PNG decoding for every object when it exceeds the cache.
-                mask = load_domain_mask(pair, "2d", self.reader, raw=True)
-                manifest = self.flows.prepare(mask, analysis, self.config["center_method"])
+                index = open_index(pair.mask) if indexed(pair.mask) else None
+                mask = None if index else load_domain_mask(pair, "2d", self.reader, raw=True)
+                manifest = self.flows.prepare(mask, analysis, self.config["center_method"],index=index,region=pair.region)
                 del mask
                 self.records[key] = Record(
                     pair,
@@ -606,12 +613,20 @@ class PatchDataset(Dataset):
                 "No eligible annotated patch found; check empty-patch and padding settings."
             )
         coordinates, image = transformed[-2:], transformed[:2]
-        ids = np.unique(labels)
-        ids = ids[ids > 0]
-        mapping = {i + 1: int(mask.labels[label]) for i, label in enumerate(ids)}
         compact = np.zeros(labels.shape, np.int64)
-        for i, label in enumerate(ids, 1):
-            compact[labels == label] = i
+        memberships = None
+        if indexed(pair.mask):
+            source_points = open_index(pair.mask).patch_memberships(coordinates, valid, pair.region)
+            mapping = dict(enumerate(source_points, 1))
+            memberships = {i: source_points[obj] for i, obj in mapping.items()}
+            for i, positions in memberships.items():
+                compact.flat[positions] = i
+        else:
+            ids = np.unique(labels)
+            ids = ids[ids > 0]
+            mapping = {i + 1: int(mask.labels[label]) for i, label in enumerate(ids)}
+            for i, label in enumerate(ids, 1):
+                compact[labels == label] = i
         if not self.validation:
             image, _, _ = apply_augmentation(
                 image, compact, self.photometric, rng=rng, return_validity=True
@@ -638,11 +653,13 @@ class PatchDataset(Dataset):
             cfg["points_sampler"]["init_args"]["sigma"],
             torch.Generator().manual_seed(seed),
             valid,
+            memberships,
         )
         support = coordinates[:, valid]
         return {
             "image": image_t,
             "labels": labels_t,
+            "memberships": memberships if self.validation else None,
             "validity": torch.from_numpy(valid),
             "pts_coord": points,
             "pts_flows": vectors,
@@ -650,7 +667,7 @@ class PatchDataset(Dataset):
             "pts_batch": torch.zeros((len(points), 1), dtype=torch.long),
             "metadata": {
                 "source_image_path": str(pair.image),
-                "source_label_path": str(pair.mask),
+                "source_label_path": str(annotation_source(pair.mask)),
                 "region": pair.region,
                 "patch_index": index,
                 "source_bounds_yx": [
@@ -664,9 +681,11 @@ class PatchDataset(Dataset):
 def collate(samples):
     metadata = [sample["metadata"] for sample in samples]
     result = flow_data_collate_fn(
-        [{k: v for k, v in sample.items() if k != "metadata"} for sample in samples]
+        [{k: v for k, v in sample.items() if k not in ("metadata","memberships")} for sample in samples]
     )
     result["metadata"] = metadata
+    if any(s.get("memberships") is not None for s in samples):
+        result["memberships"]=[s.get("memberships") for s in samples]
     return result
 
 

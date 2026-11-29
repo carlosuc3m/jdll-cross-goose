@@ -25,45 +25,58 @@ class FlowStore:
         self.bytes = 0
         self.lock = RLock()
 
-    def prepare(self, labels, analysis, center_method):
-        digest = hashlib.sha256((str(labels.shape) + center_method + ":v2").encode())
-        rows = max(1, 1024**2 // (8 * labels.shape[-1]))
-        for start in range(0, labels.shape[0], rows):
-            self.events.check()
-            chunk = np.asarray(labels[start : start + rows, :], dtype=np.int64)
-            digest.update(np.ascontiguousarray(chunk).tobytes())
+    def prepare(self, labels, analysis, center_method, *, index=None, region=()):
+        digest = hashlib.sha256((str(analysis.shape) + center_method + ":v2").encode())
+        if index is None:
+            rows = max(1, 1024**2 // (8 * labels.shape[-1]))
+            for start in range(0, labels.shape[0], rows):
+                self.events.check()
+                chunk = np.asarray(labels[start : start + rows, :], dtype=np.int64)
+                digest.update(np.ascontiguousarray(chunk).tobytes())
+        else:
+            digest.update(repr(region).encode())
+            with index.path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024**2), b""):
+                    self.events.check()
+                    digest.update(block)
         directory = self.directory / digest.hexdigest()
         directory.mkdir(exist_ok=True)
         manifest = directory / "manifest.json"
         if manifest.is_file():
             return str(manifest)
         objects = {}
-        for index, (label, region) in enumerate(analysis.objects.items(), 1):
+        origin = [a for a, b in region] if region else [0, 0]
+        for number, (label, obj) in enumerate(analysis.objects.items(), 1):
             self.events.check()
             filename = directory / f"{label}.npz"
-            bounds = tuple(slice(a, b) for a, b in region.bounds)
+            bounds = tuple(slice(a, b) for a, b in obj.bounds)
             # Upstream immediately crops each object to this same bounding box.
             # Passing the complete object crop avoids scanning a full image per ID.
             if not filename.is_file():
+                if index is None:
+                    object_mask = labels[bounds] == label
+                else:
+                    absolute = tuple(slice(a + o, b + o) for (a, b), o in zip(obj.bounds, origin))
+                    object_mask=index.read(absolute,only=label) != 0
                 flow = GridFlow.from_labels(
-                    (labels[bounds] == label).astype(np.int32),
+                    object_mask.astype(np.int32),
                     n_interpol=1,
                     flow_center_method=center_method,
                 )
-                points = flow.points[1].data + np.array([a for a, _ in region.bounds])
+                points = flow.points[1].data + np.array([a for a, _ in obj.bounds])
                 with atomic_path(filename) as temporary:
                     with temporary.open("wb") as stream:
                         np.savez_compressed(stream, points=points, flows=flow.flows[1])
             objects[str(label)] = filename.name
-            if index % 100 == 0:
+            if number % 100 == 0:
                 self.events.message(
-                    f"Prepared object flows {index}/{len(analysis.objects)}",
+                    f"Prepared object flows {number}/{len(analysis.objects)}",
                     kind="dataset",
-                    current=index,
+                    current=number,
                     maximum=len(analysis.objects),
                 )
         write_json(
-            manifest, {"objects": objects, "shape": labels.shape, "center_method": center_method}
+            manifest, {"objects": objects, "shape": analysis.shape, "center_method": center_method}
         )
         return str(manifest)
 

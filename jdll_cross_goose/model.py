@@ -115,7 +115,7 @@ class AdapterModel(CrossGooseModel):
         # cancellation and guards the undefined empty/empty AP case.
         import numpy as np
 
-        from .full_validation import compact, instance_ap
+        from .full_validation import compact, instance_ap, membership_ap
         from .inference import reconstruct
         from .runtime import CancelledError, EnvironmentError, ValidationError, is_oom
 
@@ -161,6 +161,9 @@ class AdapterModel(CrossGooseModel):
                     if used + size <= self.preview_max_bytes:
                         self.validation_previews.append(sample)
             ap = instance_ap(truths, predictions)
+            for index, members in enumerate(batch.get("memberships", [])):
+                if members is not None:
+                    ap[index]=membership_ap(members.values(),predictions[index])
             for i, threshold in enumerate([0.5, 0.75, 0.9]):
                 losses[f"val_ap_{threshold}"] = float(np.mean(ap[:, i]))
             if not all(np.isfinite(float(v)) for v in losses.values()):
