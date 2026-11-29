@@ -536,6 +536,22 @@ class Progress(L.Callback):
                 write_json(self.directory / "validation_state.json", self.schedule.state_dict())
 
 
+def check_output_directory(directory, dataset, managed):
+    allowed = {"training-ui.log"}
+    prepared_cache = None
+    if managed:
+        allowed.update({"split.json", "validation.sha256", "continuation.json", ".training.lock"})
+        # DeepIcy resolves sidecars before starting this worker, inside the reserved run.
+        if dataset == directory / ".annotation_cache" / "dataset" and (dataset / "jdll-source-pairs.json").is_file():
+            prepared_cache = dataset.parent
+    if directory.exists() and any(
+        p != prepared_cache and (p.name not in allowed or not p.is_file()) for p in directory.iterdir()
+    ):
+        raise FileExistsError(
+            f"Model output directory is not empty: {directory}; choose a new model_name"
+        )
+
+
 def run(request, events, control=None):
     request = dict(request)
     run_state = request.pop("_jdll_run", None)
@@ -551,16 +567,7 @@ def run(request, events, control=None):
         .expanduser()
         .resolve()
     )
-    allowed = {"training-ui.log"}
-    if run_state:
-        allowed.update({"split.json", "validation.sha256", "continuation.json", ".training.lock"})
-    if directory.exists() and any(
-        p.name not in allowed
-        or not p.is_file() for p in directory.iterdir()
-    ):
-        raise FileExistsError(
-            f"Model output directory is not empty: {directory}; choose a new model_name"
-        )
+    check_output_directory(directory, Path(request["dataset_path"]).resolve(), run_state is not None)
     device = None
     model = trainer = train_loader = val_loader = progress = data = None
     try:
