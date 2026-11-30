@@ -89,8 +89,34 @@ def test_mask_view_compacts_high_ids_before_float_interpolation():
 
 def test_resolved_data_defaults_are_independent(training_config):
     first = resolve_config(training_config)
+    assert first["data"]["empty_patch_fraction"] == "auto"
+    assert resolve_config({**training_config, "empty_patch_fraction": 0})["data"]["empty_patch_fraction"] == 0
     first["data"]["augmentation"]["noise_probability"] = 0.7
     assert resolve_config(training_config)["data"]["augmentation"] == {}
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_default_background_allowance_for_crowded_and_sparse_sources(training_config, tiny_dataset, tmp_path, sparse):
+    import tifffile
+
+    if sparse:
+        for path in (tiny_dataset / "train").rglob("*.tif"):
+            pixels = np.pad(tifffile.imread(path), ((96, 96), (96, 96)))
+            tifffile.imwrite(path, pixels, photometric="minisblack")
+    cfg = resolve_config({**training_config, "steps_per_epoch": 100, "validation_steps": 20,
+                          "instance_scale_normalization": False})["data"]
+    runtime = TrainingData(cfg, tmp_path / "runtime", Events())
+    try:
+        runtime.prepare(training_config["dataset_path"])
+        train, val = runtime.make_loaders()
+        slots = np.flatnonzero(train.dataset.empty_flags)
+        assert len(slots) == 5
+        assert not val.dataset.empty_flags.any()
+        samples = [train.dataset[int(i)] for i in slots]
+        assert all(sample["validity"].any() for sample in samples)
+        assert any(not sample["labels"].any() for sample in samples) == sparse
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize("method", ["M1P1", "N99"])

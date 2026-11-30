@@ -14,7 +14,8 @@ from jdll_unet.annotations import AnnotationPreparation
 from jdll_unet.augment import EmptyPatchError, apply_augmentation, make_augmentation_config
 from jdll_unet.config import AnnotationPreparationConfig, InstanceScaleNormalizationConfig
 from jdll_unet.crop_reading import CropArray
-from jdll_unet.crop_sampling import CropSampler
+from jdll_unet.config import AUTO
+from jdll_unet.crop_sampling import CropSampler, empty_patch_slots
 from jdll_unet.geometry import (
     DomainReader,
     assert_disjoint,
@@ -406,6 +407,9 @@ class PatchDataset(Dataset):
         self.runtime, self.pairs, self.validation = runtime, pairs, validation
         cfg = runtime.config
         size = cfg["val_patch_size"] if validation else cfg["augmentation_params"]["patch_size"]
+        self.empty_patch_fraction = cfg["empty_patch_fraction"] if not validation else 0.0
+        if self.empty_patch_fraction == AUTO and any(p.split_origin == "spatial_holdout" for p in pairs):
+            self.empty_patch_fraction = 0.0
         self.augmentation = make_augmentation_config(
             cfg["augmentation_profile"],
             (size, size),
@@ -530,11 +534,8 @@ class PatchDataset(Dataset):
         rng.shuffle(self.indices)
         self.empty_flags = np.zeros(len(self), dtype=bool)
         if not self.validation:
-            self.empty_flags[
-                rng.permutation(len(self))[
-                    : math.ceil(len(self) * self.runtime.config["empty_patch_fraction"])
-                ]
-            ] = True
+            count = empty_patch_slots(len(self), self.empty_patch_fraction, epoch)
+            self.empty_flags[rng.permutation(len(self))[:count]] = True
         self.cache_requests = {}
         counts = np.bincount(self.indices, minlength=len(self.pairs))
         for i, pair in enumerate(self.pairs):
@@ -578,9 +579,13 @@ class PatchDataset(Dataset):
             geometry = self.geometry
             if record.diameter is None:
                 geometry = replace(geometry, instance_scale_enabled=False)
-            empty = True if self.empty_flags[index] else None
-            if empty:
-                geometry = replace(geometry, skip_empty_patches=False)
+            empty = None
+            if self.empty_flags[index]:
+                if self.empty_patch_fraction == AUTO:
+                    geometry = replace(geometry, skip_empty_patches=False, foreground_oversampling=False)
+                else:
+                    empty = True
+                    geometry = replace(geometry, skip_empty_patches=False)
             try:
                 with runtime.reader.cache_plan(runtime.cache_requests or self.cache_requests):
                     transformed, labels, valid = apply_augmentation(

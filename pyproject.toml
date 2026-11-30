@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jdll-cross-goose"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cross-GOOSE inference and training adapter for JDLL and Python"
 readme = "README.md"
 license-files = ["THIRD_PARTY_LICENSES.txt"]
 requires-python = ">=3.11"
 dependencies = [
-  "jdll-unet[region-reading]==0.1.1",
+  "jdll-unet[region-reading]==0.1.2",
   "crossgoose @ git+https://github.com/carlosuc3m/cross-goose.git@2eef5e347801da8a389117d21dd88cc9b6c35c40",
   "numpy>=2,<3",
   "torch>=2.4,<3",

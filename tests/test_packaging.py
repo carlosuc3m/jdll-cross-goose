@@ -19,4 +19,4 @@ def test_upstream_dependency_is_pinned_to_the_headless_only_fork():
     assert "2.0.2" in dependencies["numpy"].specifier
     assert "1.26.4" not in dependencies["numpy"].specifier
     assert dependencies["jdll-unet"].extras == {"region-reading"}
-    assert str(dependencies["jdll-unet"].specifier) == "==0.1.1"
+    assert str(dependencies["jdll-unet"].specifier) == "==0.1.2"

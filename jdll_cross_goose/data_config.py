@@ -4,7 +4,7 @@ import math
 from copy import deepcopy
 from dataclasses import asdict
 
-from jdll_unet.config import parse_training_config
+from jdll_unet.config import AUTO, parse_training_config
 from jdll_unet.scale import resolve_instance_scale_mode
 
 DATA_DEFAULTS = {
@@ -14,7 +14,7 @@ DATA_DEFAULTS = {
     "foreground_probability": 0.4,
     "skip_empty_images": True,
     "skip_empty_patches": True,
-    "empty_patch_fraction": 0.0,
+    "empty_patch_fraction": AUTO,
     "empty_patch_max_retries": 8,
     "include_empty_patches_after_max_retries": False,
     "max_padding_ratio": 1.0,
@@ -52,6 +52,8 @@ def resolve_data_options(config, request):
     config["instance_scale_normalization"] = asdict(scale)
     for key in ("foreground_probability", "empty_patch_fraction", "validation_fraction"):
         value = config[key]
+        if key == "empty_patch_fraction" and value == AUTO:
+            continue
         if (
             isinstance(value, bool)
             or not isinstance(value, int | float)
