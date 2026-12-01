@@ -1,6 +1,6 @@
 """Cross-GOOSE integration without an Appose dependency."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.3"
 
 
 def __getattr__(name):
