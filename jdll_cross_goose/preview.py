@@ -24,7 +24,29 @@ def write_preview(model, pairs, directory, epoch, config, events):
     return write_cached_preview(previews, directory, epoch, events)
 
 
-def write_cached_preview(previews, directory, epoch, events):
+def training_preview(model, data, directory, epoch, events):
+    import torch
+    from .training_data import PatchDataset
+    from .inference import reconstruct
+    dataset = PatchDataset(data,data.train_pairs,True,preview=True)
+    sample = dataset[0]
+    training = model.training
+    try:
+        model.eval()
+        with torch.inference_mode():
+            image = sample["image"].unsqueeze(0).to(model.device)
+            maps = model.image_to_maps(image,apply_sigmoids=False)["T1"][0].detach().float().cpu()
+            result = reconstruct(model,maps,model.inference_config,events)
+    finally:
+        model.train(training)
+    prediction = result["labels"].copy()
+    prediction[~sample["validity"].numpy()] = 0
+    write_cached_preview([dict(image=sample["image"].numpy(),labels=sample["labels"].numpy(),
+                         probability=result["cell_probability"],prediction=prediction,metadata=sample["metadata"])],
+                         directory,epoch,events,scope="training")
+
+
+def write_cached_preview(previews, directory, epoch, events, scope="validation"):
     """Publish the exact regular-validation predictions; never forward the model again."""
     directory = Path(directory) / "previews"
     directory.mkdir(parents=True, exist_ok=True)
@@ -44,7 +66,7 @@ def write_cached_preview(previews, directory, epoch, events):
                 "initial_plane": 0,
             }
         )
-    value = {"schema_version": 1, "epoch": epoch, "n_dim": 2, "samples": samples}
+    value = {"schema_version": 1, "epoch": epoch, "n_dim": 2, "samples": samples, "scope": scope}
     path, latest = directory / f"epoch-{epoch:04d}.json", directory / "latest.json"
     write_json(path, value)
     write_json(latest, value)
@@ -63,6 +85,6 @@ def write_cached_preview(previews, directory, epoch, events):
             "preview_path": str(path.resolve()),
             "latest_preview_path": str(latest.resolve()),
             "samples": len(samples),
-            "message": f"Saved validation examples for epoch {epoch} at: {path.resolve()}",
+            "message": f"Saved {scope} examples for epoch {epoch} at: {path.resolve()}",
         }
     )

@@ -10,8 +10,8 @@ readme = "README.md"
 license-files = ["THIRD_PARTY_LICENSES.txt"]
 requires-python = ">=3.11"
 dependencies = [
-  "jdll-unet[region-reading] @ git+https://github.com/carlosuc3m/jdll-unet.git@a72c8d0cd4e0781d6af371a85a3d43e2ba75c193",
-  "jdll-roi @ git+https://github.com/carlosuc3m/jdll-roi.git@e5310d36cd8ea62639ef19f8d0373be7c878f5c4",
+  "jdll-unet[region-reading] @ git+https://github.com/carlosuc3m/jdll-unet.git@d49a6d5d8ce89fb4cc47be7418c6d59ca05c815c",
+  "jdll-roi @ git+https://github.com/carlosuc3m/jdll-roi.git@cea5f2b4910a3e77b03f8f9aed317b6d9c8808fb",
   "crossgoose @ git+https://github.com/carlosuc3m/cross-goose.git@2eef5e347801da8a389117d21dd88cc9b6c35c40",
   "numpy>=2,<3",
   "torch>=2.4,<3",

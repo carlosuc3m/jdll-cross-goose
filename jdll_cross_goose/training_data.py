@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import itertools
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -60,6 +62,7 @@ class TrainingData:
         self.records = {}
         self.loaders = []
         self.cache_requests = {}
+        self.windows = None
         self.context = image_reading_session(self.emit)
         self.session = self.context.__enter__()
         try:
@@ -159,7 +162,10 @@ class TrainingData:
             train, val = continuation.restore_domains(train, val, self.events.message)
         if not train:
             raise ValueError(f"No training image/mask pairs in {root}")
-        if not val:
+        planner = getattr(continuation, "window_planner", None)
+        annotated = [p for p in train if any(p.plane_positive_counts)]
+        planned = planner is not None and not val and 0 < len(annotated) <= 5
+        if not val and not planned:
             if len({p.source_id for p in train}) == 1:
 
                 def feasible(pair, training):
@@ -277,7 +283,11 @@ class TrainingData:
             raise ValueError(
                 "No annotated training images remain; disable skip_empty_images explicitly to train on negatives."
             )
+        if planned:
+            train,val = self.plan_windows(planner, continuation, train, len(annotated) == len(supplied[0]) if supplied else len(annotated) == len(train))
+            statistics = [d for p in train if (d := self.records[str(p.image),p.region].diameter)]
         reference = float(np.median(statistics)) if statistics else None
+        self.validation_diameter = reference
         normalized = [diameter * self.nominal_scale(diameter) for diameter in statistics]
         self.statistics = {
             "method": "per_source_median_"
@@ -289,7 +299,8 @@ class TrainingData:
         }
         for pair in val:
             # A validation label must not supply a privileged scale hint.
-            self.records[(str(pair.image), pair.region)].diameter = reference
+            if not planned:
+                self.records[(str(pair.image), pair.region)].diameter = reference
         self.train_pairs, self.val_pairs = train, val
         write_json(self.directory / "annotation_statistics.json", self.preparation.diagnostics())
         write_json(
@@ -309,6 +320,44 @@ class TrainingData:
             kind="dataset",
         )
         return train, val, self.statistics
+
+    def plan_windows(self, planner, run, pairs, all_annotated):
+        cfg = self.config
+        sources = {os.path.relpath(p.image, run.source_root).replace(os.sep, "/"):p for p in pairs
+                   if self.records[str(p.image),p.region].analysis.objects}
+        self.events.message("Finding a suitable training and validation split…", kind="dataset")
+        training_patch, validation_patch = cfg["augmentation_params"]["patch_size"], cfg["val_patch_size"]
+        def grids(training):
+            ds = [d for k in training if (d := self.records[str(sources[k].image),sources[k].region].diameter)]
+            reference = float(np.median(ds)) if ds else None
+            result = {}
+            for k,p in sources.items():
+                record = self.records[str(p.image),p.region]
+                index = open_index(p.mask) if indexed(p.mask) else None
+                result[k] = tuple([planner.MaskGrid(k,p.domain_shape,(size,size),self.nominal_scale(diameter),
+                                     record.analysis.objects,array=CropArray(p,self.reader,mask=True),index=index)]
+                                  for size,diameter in ((training_patch,record.diameter),(validation_patch,reference)))
+            return result
+        route,tr,va = planner.allocate(sources,grids,small=all_annotated,seed=cfg["seed"],check=self.events.check)
+        if not tr:
+            raise ValueError("No foreground survives at the resolved Cross-GOOSE training scale.")
+        run.record_windows(route,sources,tr,va,cfg["seed"],(training_patch,)*2)
+        if route == "whole_small":
+            train, val = tr, va
+            tiles = []
+            for k in val:
+                g = grids(train)[k][1][0]
+                for o in itertools.product(*(range(0,n,s) for n,s in zip(g.shape,g.patch))):
+                    tiles.append(planner.Anchor(k,None,o,g.patch,g.shape,g.outline(o),frozenset()))
+            self.windows = dict(train=None,val=tiles,held=(),sources=sources)
+        else:
+            train,val = sorted({a.source for a in tr}), sorted({a.source for a in va})
+            self.windows = dict(train=tr,val=va,held=va,sources=sources)
+        from collections import Counter
+        reads = (Counter(sources[a.source].image for a in tr+va) if route=="windows" else
+                 {p.image:max(1,math.ceil(math.prod(p.domain_shape)/training_patch**2)) for p in sources.values()})
+        self.reader.plan_sources(reads,run.directory)
+        return [sources[k] for k in train], [sources[k] for k in val]
 
     def raw_image(self, pair):
         return CropArray(
@@ -403,10 +452,15 @@ class TrainingData:
 
 
 class PatchDataset(Dataset):
-    def __init__(self, runtime, pairs, validation):
+    def __init__(self, runtime, pairs, validation, *, preview=False):
         self.runtime, self.pairs, self.validation = runtime, pairs, validation
+        self.anchors = runtime.windows["val" if validation else "train"] if runtime.windows else None
+        if preview:
+            self.anchors = runtime.windows["train"][:1]
+        if self.anchors is not None:
+            self.pairs = pairs = [runtime.windows["sources"][a.source] for a in self.anchors]
         cfg = runtime.config
-        size = cfg["val_patch_size"] if validation else cfg["augmentation_params"]["patch_size"]
+        size = cfg["val_patch_size"] if validation and not preview else cfg["augmentation_params"]["patch_size"]
         self.empty_patch_fraction = cfg["empty_patch_fraction"] if not validation else 0.0
         if self.empty_patch_fraction == AUTO and any(p.split_origin == "spatial_holdout" for p in pairs):
             self.empty_patch_fraction = 0.0
@@ -474,7 +528,8 @@ class PatchDataset(Dataset):
             foreground_oversampling=False,
         )
         self.samplers = {}
-        weights = np.array([max(1, math.ceil(math.prod(p.domain_shape) / size**2)) for p in pairs])
+        weights = (np.ones(len(pairs)) if self.anchors is not None else
+                   np.array([max(1, math.ceil(math.prod(p.domain_shape) / size**2)) for p in pairs]))
         requested = cfg["validation_steps"] if validation else cfg["steps_per_epoch"]
         microbatches = (
             requested * (1 if validation else cfg["accumulation_steps"]) if requested else None
@@ -496,9 +551,11 @@ class PatchDataset(Dataset):
         if not validation:
             effective = batch * cfg["accumulation_steps"]
             self.sample_count = math.ceil(self.sample_count / effective) * effective
-        self.weights = weights / weights.sum()
+        if self.anchors is not None and validation:
+            self.sample_count = len(pairs)
+        self.weights = weights / weights.sum() if len(weights) else weights
         self.set_epoch(0)
-        if validation:
+        if validation and len(self) and not preview:
             path = runtime.directory / "validation_plan.json"
             write_json(
                 path,
@@ -529,8 +586,8 @@ class PatchDataset(Dataset):
         )
         # Cover every source before drawing additional size-weighted patches.
         base = rng.permutation(len(self.pairs))[: self.sample_count]
-        extra = rng.choice(len(self.pairs), max(0, self.sample_count - len(base)), p=self.weights)
-        self.indices = np.concatenate((base, extra))
+        extra = rng.choice(len(self.pairs), self.sample_count - len(base), p=self.weights) if self.sample_count > len(base) else []
+        self.indices = np.concatenate((base, extra)).astype(np.intp)
         rng.shuffle(self.indices)
         self.empty_flags = np.zeros(len(self), dtype=bool)
         if not self.validation:
@@ -571,12 +628,22 @@ class PatchDataset(Dataset):
             record = runtime.records[(str(pair.image), pair.region)]
             image = ImageView(runtime.raw_image(pair), record.normalization, cfg["grayscale"])
             mask = MaskView(CropArray(pair, runtime.reader, mask=True), record.label_ids)
-            if source not in self.samplers:
+            if self.anchors is not None:
+                from jdll_unet.window_sampling import ModelGridArray, WindowSampler
+                anchor = self.anchors[source]
+                image = ModelGridArray(image,anchor.shape,mask=False)
+                mask = ModelGridArray(mask,anchor.shape,mask=True)
+                if source not in self.samplers:
+                    self.samplers[source] = WindowSampler(anchor,() if self.validation else runtime.windows["held"],
+                                                         pair.domain_shape,anchor.shape,not self.validation)
+            elif source not in self.samplers:
                 self.samplers[source] = CropSampler(
                     record.analysis, pair.domain_shape, seed=cfg["seed"], instances=True
                 )
             sampler = self.samplers[source]
             geometry = self.geometry
+            if self.anchors is not None:
+                geometry = replace(geometry,nominal_scale=1.)
             if record.diameter is None:
                 geometry = replace(geometry, instance_scale_enabled=False)
             empty = None
@@ -629,7 +696,7 @@ class PatchDataset(Dataset):
         else:
             ids = np.unique(labels)
             ids = ids[ids > 0]
-            mapping = {i + 1: int(mask.labels[label]) for i, label in enumerate(ids)}
+            mapping = {i + 1: int(record.label_ids[label]) for i, label in enumerate(ids)}
             for i, label in enumerate(ids, 1):
                 compact[labels == label] = i
         if not self.validation:

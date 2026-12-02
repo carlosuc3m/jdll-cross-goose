@@ -268,6 +268,7 @@ class Progress(L.Callback):
         from jdll_unet.validation_control import FullValidationSchedule
 
         self.data = data
+        self.full_pass = None
         self.schedule = FullValidationSchedule(
             config["adapter"]["validation"]["full_every"], control, self.control_event
         )
@@ -337,11 +338,12 @@ class Progress(L.Callback):
                 self.events.message("Restored optimizer and " + ("original LR schedule." if exact else "replanned remaining LR schedule."))
             else:
                 self.events.message("Restoring weights with a fresh optimizer.")
-            self.best_path = self.last_path.parent / "best.ckpt"
-            with atomic_path(self.best_path) as temporary:
-                trainer.save_checkpoint(temporary, weights_only=False)
-            self.run.checkpoint("best", self.offset, self.best_path, self.best_path, self.best_score)
-        self.schedule.event("ready", supported=True)
+            if self.val_pairs:
+                self.best_path = self.last_path.parent / "best.ckpt"
+                with atomic_path(self.best_path) as temporary:
+                    trainer.save_checkpoint(temporary, weights_only=False)
+                self.run.checkpoint("best", self.offset, self.best_path, self.best_path, self.best_score)
+        self.schedule.event("ready", supported=bool(self.val_pairs) and self.data.windows is None)
         self.emit_progress(trainer, epoch=self.offset)
 
     def emit_progress(self, trainer, *, epoch=None):
@@ -395,7 +397,7 @@ class Progress(L.Callback):
                 self.emit_progress(trainer)
 
     def on_validation_start(self, trainer, pl_module):
-        self.full_pass = self.schedule.boundary(trainer.current_epoch + 1 + self.offset)
+        self.full_pass = self.schedule.boundary(trainer.current_epoch + 1 + self.offset) if self.data.windows is None else None
         pl_module.validation_previews = []
         self.events.message(f"Validating epoch {trainer.current_epoch + 1 + self.offset}", kind="validation")
 
@@ -421,21 +423,21 @@ class Progress(L.Callback):
         self.events.check()
         epoch = trainer.current_epoch + 1 + self.offset
         values = trainer.callback_metrics
-        losses = {
-            "train/total_loss": float(values["loss"]),
-            "val/total_loss": float(values["val_loss"]),
-        }
-        metrics = {f"val/ap_{t}": float(values[f"val_ap_{t}"]) for t in (0.5, 0.75, 0.9)}
+        losses = {"train/total_loss": float(values["loss"])}
+        metrics = {}
+        if self.val_pairs:
+            losses["val/total_loss"] = float(values["val_loss"])
+            metrics = {f"val/ap_{t}": float(values[f"val_ap_{t}"]) for t in (0.5, 0.75, 0.9)}
         if not all(math.isfinite(v) for v in [*losses.values(), *metrics.values()]):
             raise TrainingError("Epoch aggregation produced non-finite values")
         self.history["epochs"].append(epoch)
         for group, data in (("losses", losses), ("metrics", metrics)):
             for key, value in data.items():
                 self.history[group].setdefault(key, []).append(value)
-        score = metrics["val/ap_0.75"]
-        improved = score > self.best_score
+        score = metrics.get("val/ap_0.75")
+        improved = score is not None and score > self.best_score
         improved_thresholds = [
-            t for t in (0.5, 0.75, 0.9) if metrics[f"val/ap_{t}"] > self.best_by_threshold[str(t)]
+            t for t in (0.5, 0.75, 0.9) if metrics and metrics[f"val/ap_{t}"] > self.best_by_threshold[str(t)]
         ]
         for threshold in improved_thresholds:
             self.best_by_threshold[str(threshold)] = metrics[f"val/ap_{threshold}"]
@@ -484,7 +486,8 @@ class Progress(L.Callback):
             {
                 "type": "progress",
                 "epoch_complete": True,
-                "message": f"Epoch {epoch}: train loss {losses['train/total_loss']:.5f}, val AP@0.75 {score:.4f}",
+                "message": f"Epoch {epoch}: train loss {losses['train/total_loss']:.5f}" +
+                           (f", val AP@0.75 {score:.4f}" if score is not None else ""),
                 "epoch": epoch,
                 "step": (trainer.global_step + self.step_offset),
                 "total_epochs": (trainer.max_epochs + self.offset),
@@ -497,9 +500,11 @@ class Progress(L.Callback):
         )
         if self.config["adapter"]["previews"]:
             try:
-                write_preview(
-                    pl_module, self.val_pairs, self.directory, epoch, self.config, self.events
-                )
+                if self.val_pairs:
+                    write_preview(pl_module, self.val_pairs, self.directory, epoch, self.config, self.events)
+                else:
+                    from .preview import training_preview
+                    training_preview(pl_module,self.data,self.directory,epoch,self.events)
             except (CancelledError, torch.OutOfMemoryError):
                 raise
             except Exception as exc:
@@ -605,7 +610,7 @@ def run(request, events, control=None):
         directory.mkdir(parents=True, exist_ok=True)
         data = TrainingData(cfg["data"], directory, events)
         train_pairs, val_pairs, statistics = data.prepare(request["dataset_path"], run_state)
-        if run_state:
+        if run_state and data.windows is None:
             run_state.record_domains(*[[(p.image, p.mask, p.region) for p in group] for group in (train_pairs, val_pairs)])
         train_loader, val_loader = data.make_loaders()
         cfg["data"]["resolved_patches_per_epoch"] = len(train_loader.dataset)
@@ -646,8 +651,11 @@ def run(request, events, control=None):
         progress = Progress(events, directory, cfg, data, control)
         progress.run = run_state
         progress.offset = run_state.start if run_state else 0
-        trainer = L.Trainer(**cfg["trainer"], callbacks=[progress], default_root_dir=str(directory))
-        if run_state and run_state.selected:
+        trainer_options = dict(cfg["trainer"])
+        if not val_pairs:
+            trainer_options.update(limit_val_batches=0, num_sanity_val_steps=0)
+        trainer = L.Trainer(**trainer_options, callbacks=[progress], default_root_dir=str(directory))
+        if run_state and run_state.selected and val_pairs:
             score = run_state.selected.get("score")
             if run_state.validation_changed or score is None:
                 trainer.validate(model, dataloaders=val_loader, verbose=False)
@@ -660,7 +668,7 @@ def run(request, events, control=None):
         result = {
             "model_dir": str(directory),
             "last_checkpoint": str(progress.last_path),
-            "best_checkpoint": str(progress.best_path),
+            "best_checkpoint": str(progress.best_path) if progress.best_path else None,
             "config_path": str(cfg_path),
             "history": progress.history,
             "dataset_manifest": manifest,
