@@ -216,6 +216,9 @@ class TrainingData:
             for pair in pairs:
                 self.events.check()
                 analysis = self.preparation.statistics(pair, "2d", self.reader)
+                if split == "val" and not analysis.objects and indexed(pair.mask):
+                    self.events.message(f"Skipping empty ROI annotation in validation: {pair.image.name}",kind="dataset")
+                    continue
                 if split == "train" and not analysis.objects and self.config["skip_empty_images"]:
                     self.events.message(
                         f"Skipped unannotated training image: {pair.image}", kind="dataset"
@@ -338,7 +341,8 @@ class TrainingData:
                                      record.analysis.objects,array=CropArray(p,self.reader,mask=True),index=index)]
                                   for size,diameter in ((training_patch,record.diameter),(validation_patch,reference)))
             return result
-        route,tr,va = planner.allocate(sources,grids,small=all_annotated,seed=cfg["seed"],check=self.events.check)
+        route,tr,va = planner.allocate(sources,grids,small=all_annotated,seed=cfg["seed"],check=self.events.check,
+                run=run,source_paths={k:(p.image,p.mask) for k,p in sources.items()})
         if not tr:
             raise ValueError("No foreground survives at the resolved Cross-GOOSE training scale.")
         run.record_windows(route,sources,tr,va,cfg["seed"],(training_patch,)*2)
@@ -654,6 +658,7 @@ class PatchDataset(Dataset):
                     empty = True
                     geometry = replace(geometry, skip_empty_patches=False)
             try:
+                support = {"image_support": None}
                 with runtime.reader.cache_plan(runtime.cache_requests or self.cache_requests):
                     transformed, labels, valid = apply_augmentation(
                         image,
@@ -665,6 +670,7 @@ class PatchDataset(Dataset):
                         sampler=sampler,
                         empty=empty,
                         return_validity=True,
+                        metadata=support,
                     )
                 labels = np.where(valid, labels, 0)
                 if (
@@ -713,7 +719,8 @@ class PatchDataset(Dataset):
                 max_attempts=self.augmentation.cutout_max_attempts,
             )
             image[:, cutout] = 0
-        image[:, ~valid] = -1 if cfg["image_normalization"] == "M1P1" else 0
+        real = support["image_support"]
+        image[:, ~(valid if real is None else real)] = -1 if cfg["image_normalization"] == "M1P1" else 0
         flow = runtime.flows.get(record.flow, mapping.values(), cfg["gridflow_n_interpol"])
         warped = WarpedFlow(flow, coordinates, mapping)
         image_t, labels_t = torch.from_numpy(np.ascontiguousarray(image)), torch.from_numpy(compact)
